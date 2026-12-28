@@ -35,6 +35,73 @@ def in_value(value):
     return f"'{value}'" if isinstance(value, str) else value
 
 
+def _equals_clause(mapping):
+    """Build a parameterized AND-joined equality clause.
+
+    Parameters
+    ----------
+    mapping : dict
+        Column names mapped to values. Keys must be trusted SQL identifiers.
+
+    Returns
+    -------
+    clause : str
+        SQL fragment such as ``col1 = ? AND col2 = ?``.
+    params : list
+        Values bound to the placeholders, in column order.
+    """
+    if not mapping:
+        return "1=1", []
+    clause = " AND ".join(f"{key} = ?" for key in mapping)
+    return clause, list(mapping.values())
+
+
+def _like_clause(mapping):
+    """Build a parameterized AND-joined LIKE clause.
+
+    Parameters
+    ----------
+    mapping : dict
+        Column names mapped to LIKE patterns. Keys must be trusted SQL
+        identifiers.
+
+    Returns
+    -------
+    clause : str
+        SQL fragment such as ``col1 LIKE ? AND col2 LIKE ?``.
+    params : list
+        Patterns bound to the placeholders, in column order.
+    """
+    if not mapping:
+        return "1=1", []
+    clause = " AND ".join(f"{key} LIKE ?" for key in mapping)
+    return clause, list(mapping.values())
+
+
+def _days_between_clause(date, past, future):
+    """Build a parameterized SQL date-window clause.
+
+    Parameters
+    ----------
+    date : str
+        Reference date (``YYYY-MM-DD``).
+    past : float
+        Number of days before ``date`` to include.
+    future : float
+        Number of days after ``date`` to include.
+
+    Returns
+    -------
+    clause : str
+        SQL fragment with four ``?`` placeholders.
+    params : list
+        Bound values ``[date, past_modifier, date, future_modifier]``.
+    """
+    clause = "date >= date(?, ?) AND date <= date(?, ?)"
+    params = [date, f"-{past:.0f} days", date, f"+{future:.0f} days"]
+    return clause, params
+
+
 def exposure_constraint(exposure=0, tolerance=1000000):
     return f"exposure between {exposure-tolerance} and {exposure+tolerance}"
 
@@ -165,17 +232,12 @@ class FitsManager:
                 f"INSERT or IGNORE INTO observations({UNIQUE_FIELDS}, files) VALUES ({QMARKS_UNIQUE}, 0)",
                 obs,
             )
-            query = " AND ".join(
-                [
-                    f"{str(key)} = {in_value(value)}"
-                    for key, value in zip(UNIQUE_FIELDS_LIST, obs)
-                ]
-            )
+            query, params = _equals_clause(dict(zip(UNIQUE_FIELDS_LIST, obs)))
             id = self.con.execute(
-                f"SELECT id FROM observations where {query}"
+                f"SELECT id FROM observations where {query}", params
             ).fetchall()[0][0]
             self.con.execute(
-                f"UPDATE observations SET files = files + 1 WHERE id = {id}"
+                "UPDATE observations SET files = files + 1 WHERE id = ?", (id,)
             )
 
         # or IGNORE to handle the unique constraint
@@ -230,7 +292,9 @@ class FitsManager:
 
     def _path_in(self, path):
         return (
-            self.con.execute(f"SELECT * FROM files WHERE path='{path}'").fetchone()
+            self.con.execute(
+                "SELECT * FROM files WHERE path=?", (str(path),)
+            ).fetchone()
             is not None
         )
 
@@ -357,21 +421,21 @@ class FitsManager:
 
         columns.update(inputs)
 
-        where = " AND ".join(
-            [f"{key} LIKE {in_value(value)}" for key, value in columns.items()]
-        )
-        query = f"select * from observations where {where}"
+        where, params = _like_clause(columns)
 
         if hide_exposure:
-            query = f"select *, SUM(files) from observations where {where} GROUP BY date, telescope, target, filter, type"
-            df = self.to_pandas(query)
+            query = (
+                f"select *, SUM(files) from observations where {where} "
+                "GROUP BY date, telescope, target, filter, type"
+            )
+            df = self.to_pandas(query, params=params)
             df["files"]
             df = df.drop(columns=["files", "exposure"]).rename(
                 columns={"SUM(files)": "files"}
             )
         else:
             query = f"select * from observations where {where}"
-            df = self.to_pandas(query)
+            df = self.to_pandas(query, params=params)
 
         return df.set_index(["id"])
 
@@ -417,14 +481,13 @@ class FitsManager:
 
         columns.update(inputs)
 
-        where = " AND ".join(
-            [f"{key} LIKE {in_value(value)}" for key, value in columns.items()]
-        )
+        where, params = _like_clause(columns)
         where += f" AND {exposure_constraint(exposure, tolerance)}"
 
         del columns["id"]
         df = self.to_pandas(
-            f"select {','.join(columns.keys())} from files where {where} order by jd"
+            f"select {','.join(columns.keys())} from files where {where} order by jd",
+            params=params,
         )
         return df
 
@@ -477,20 +540,22 @@ class FitsManager:
         files = {}
 
         obs_dict = self.observations(id=i, hide_exposure=False).to_dict("records")[0]
-        sql_days = SQL_DAYS_BETWEEN.format(
-            date=obs_dict["date"], future=future, past=past
+        sql_days, days_params = _days_between_clause(
+            obs_dict["date"], past=past, future=future
         )
         sql_exposure = exposure_constraint(
             exposure=obs_dict["exposure"], tolerance=tolerance
         )
 
         files[lights] = self.to_pandas(
-            f"SELECT path from files where id = {i} order by jd"
+            "SELECT path from files where id = ? order by jd", params=(i,)
         ).values.flatten()
         dfs = []
 
         if show:
-            dfs.append(self.to_pandas(f"SELECT * from observations where id = {i}"))
+            dfs.append(
+                self.to_pandas("SELECT * from observations where id = ?", params=(i,))
+            )
 
         for type in ("dark", "bias", "flat"):
             fields = ["width", "height"]
@@ -499,32 +564,33 @@ class FitsManager:
             if type == "flat":
                 fields.append("filter")
 
-            query = " AND ".join(
-                [f"{key} = {in_value(obs_dict[key])}" for key in fields]
-            )
-            query += f" AND type = '{type}'"
-            query = query.format(**obs_dict)
+            query, query_params = _equals_clause({key: obs_dict[key] for key in fields})
+            query += " AND type = ?"
+            query_params = query_params + [type]
+            nested_params = query_params + days_params + query_params
 
             obs_ids = self.to_pandas(
                 f"""SELECT id FROM observations WHERE {sql_exposure} AND {query}
                 AND date = (SELECT MAX(date) FROM files WHERE {sql_days} AND {query})
-            """
+            """,
+                params=nested_params,
             ).values.flatten()
 
             if show:
                 dfs.append(
                     self.to_pandas(
                         f"""SELECT * FROM observations WHERE {sql_exposure} 
-                    AND {query} AND type = '{type}'
+                    AND {query} AND type = ?
                     AND date = (SELECT MAX(date) FROM files 
                     WHERE {sql_days} AND {query})
-                """
+                """,
+                        params=query_params + [type] + days_params + query_params,
                     )
                 )
 
             _files = [
                 self.to_pandas(
-                    f"select path from files where id={j} order by jd"
+                    "select path from files where id=? order by jd", params=(j,)
                 ).values.flatten()
                 for j in obs_ids
             ]
@@ -724,7 +790,7 @@ class FitsManager:
     def _repr_html_(self):
         return self.observations()._repr_html_()
 
-    def to_pandas(self, query):
+    def to_pandas(self, query, params=None):
         """
         Execute a SQL query and return the result as a pandas DataFrame.
 
@@ -732,13 +798,17 @@ class FitsManager:
         ----------
         query : str
             The SQL query to execute.
+        params : list, tuple or dict, optional
+            Parameters to bind to query placeholders. Default is None.
 
         Returns
         -------
         pandas.DataFrame
             The result of the query as a pandas DataFrame.
         """
-        return pd.read_sql_query(query, self.con)
+        if params is None:
+            return pd.read_sql_query(query, self.con)
+        return pd.read_sql_query(query, self.con, params=params)
 
     def _update_observations(self, verbose=False):
         """
@@ -759,19 +829,15 @@ class FitsManager:
             self.con.commit()
 
             # get its id
-            query = " AND ".join(
-                [
-                    f"{str(key)} = {in_value(value)}"
-                    for key, value in zip(UNIQUE_FIELDS_LIST, obs)
-                ]
-            )
+            query, params = _equals_clause(dict(zip(UNIQUE_FIELDS_LIST, obs)))
             obs_id = self.con.execute(
-                f"SELECT id FROM observations where {query}"
+                f"SELECT id FROM observations where {query}", params
             ).fetchall()[0][0]
 
             # and fill files id values
             self.con.execute(
-                f"UPDATE files SET id = ? WHERE id is NULL AND {query}", [obs_id]
+                f"UPDATE files SET id = ? WHERE id is NULL AND {query}",
+                [obs_id, *params],
             )
             files_updated = self.con.execute("select changes()").fetchall()[0][0]
             self.con.execute(
